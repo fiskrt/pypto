@@ -1,6 +1,11 @@
 {
   "dynamic_reads": [
     {
+      "function": "_forwarded_target",
+      "path": "python/pypto/jit/_toolchain.py",
+      "reason": "Reads the executable selector named by the recognized PTOAS forwarding command. The target is fingerprinted and this setting is checked on process memo hits."
+    },
+    {
       "function": "_compile_vpto_helpers",
       "path": "python/pypto/runtime/kernel_compiler.py",
       "reason": "Forwards the caller environment to native SIMT object compilation while replacing ASCEND_HOME_PATH with the selected SDK root. Actual compiler processes retain loader injection and diagnostics; tool resolution remains classified at its consumer."
@@ -137,10 +142,6 @@
     "PTOAS_PYTHON": {
       "category": "tool_resolution",
       "reason": "Packaged PTOAS launcher interpreter selection; inventory interpreter resources and native dependencies."
-    },
-    "REAL_PTOAS": {
-      "category": "tool_resolution",
-      "reason": "Selects the compiler behind a forwarding PTOAS shell wrapper."
     },
     "PTOAS_ROOT": {
       "category": "tool_resolution",

@@ -47,7 +47,12 @@ _identity_cache = InstallationIdentityCache()
 _discovery_lock = threading.Lock()
 # ldd is subprocess-bound, not CPU-bound; this only caps how many run at once.
 _LDD_WORKERS = 32
-_identities: dict[tuple[Any, ...], ToolchainIdentity] = {}
+_identities: dict[tuple[Any, ...], tuple[ToolchainIdentity, dict[str, str]]] = {}
+
+
+def _forwarded_target(name: str) -> str:
+    """Read the specific executable selector found in a forwarding shell wrapper."""
+    return os.environ.get(name, "")
 
 
 def _run(command: list[str], *, cwd: Path | None = None) -> str:
@@ -995,7 +1000,6 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             sanitizers,
             os.environ.get("ASCEND_HOME_PATH"),
             os.environ.get("PTOAS_ROOT"),
-            os.environ.get("REAL_PTOAS"),
             loader_path,
             loader_cwd,
             os.environ.get("PTOAS_PYTHON"),
@@ -1024,22 +1028,28 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
         # can affect execution even when selected executable paths are equal).
         selected = (os.getcwd(), os.environ.get("PATH"), build_context)
         with _discovery_lock:
-            identity = _identities.get(selected)
-            if identity is None:
-                ptoas = find_ptoas_binary()
-                if ptoas is None:
-                    raise ValueError("PTOAS is unavailable")
-                if policy == "content":
-                    inputs = _discover(_selected_compiler(platform), ptoas, runtime_name)
-                else:
-                    from ._build_identity import discover_builds  # noqa: PLC0415
+            cached = _identities.get(selected)
+            if cached is not None:
+                identity, selectors = cached
+                if all(_forwarded_target(name) == target for name, target in selectors.items()):
+                    return identity
+            forwarded_env: dict[str, str] = {}
+            ptoas = find_ptoas_binary()
+            if ptoas is None:
+                raise ValueError("PTOAS is unavailable")
+            if policy == "content":
+                inputs = _discover(_selected_compiler(platform), ptoas, runtime_name)
+            else:
+                from ._build_identity import discover_builds  # noqa: PLC0415
 
-                    inputs = discover_builds(lambda: _selected_compiler(platform), ptoas, runtime_name)
-                identity = _identity_cache.capture(inputs)
-                if identity.usable:
-                    if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
-                        identity = replace(identity, pypto=digest_record((identity.pypto, build_context)))
-                    _identities[selected] = identity
+                inputs = discover_builds(
+                    lambda: _selected_compiler(platform), ptoas, runtime_name, forwarded_env
+                )
+            identity = _identity_cache.capture(inputs)
+            if identity.usable:
+                if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):
+                    identity = replace(identity, pypto=digest_record((identity.pypto, build_context)))
+                _identities[selected] = (identity, forwarded_env)
             return identity
     except Exception as exc:
         # Discovery is optional cache evidence, including adapter/schema drift.

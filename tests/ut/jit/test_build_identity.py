@@ -127,7 +127,7 @@ def selected_build(tmp_path, monkeypatch):
         return "compiler version 1"
 
     monkeypatch.setattr(_toolchain, "_run", run)
-    monkeypatch.setattr(identity, "_ptoas_identity", lambda selected: selected)
+    monkeypatch.setattr(identity, "_ptoas_identity", lambda selected, **kwargs: selected)
     compiler = SimpleNamespace(
         project_root=root,
         platform="a2a3sim",
@@ -722,11 +722,12 @@ def test_ptoas_requires_interpreter_evidence(selected_ptoas_wheel, field, value)
         identity._ptoas_identity(str(wheel.launcher))
 
 
-def test_forwarding_ptoas_wrapper_tracks_launcher_and_compiler(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selector", ["REAL_PTOAS", "PROJECT_ASSEMBLER"])
+def test_forwarding_ptoas_wrapper_tracks_launcher_and_compiler(tmp_path, monkeypatch, selector):
     target = _elf(tmp_path / "compiler", b"a" * 20)
-    monkeypatch.setenv("REAL_PTOAS", str(target))
+    monkeypatch.setenv(selector, str(target))
     wrapper = tmp_path / "wrapper"
-    script = '#!/bin/sh\nPYTHONPATH= exec "$REAL_PTOAS" "$@"\n'
+    script = f'#!/bin/sh\nPYTHONPATH= exec "${selector}" "$@"\n'
     wrapper.write_text(script)
     first = identity._ptoas_identity(str(wrapper))
     assert identity._ptoas_identity(str(wrapper)) == first
@@ -735,9 +736,36 @@ def test_forwarding_ptoas_wrapper_tracks_launcher_and_compiler(tmp_path, monkeyp
     assert first != second
     _elf(target, b"b" * 20)
     assert identity._ptoas_identity(str(wrapper)) != second
-    monkeypatch.setenv("REAL_PTOAS", str(wrapper))
+    monkeypatch.setenv(selector, str(wrapper))
     with pytest.raises(ValueError, match="cycle"):
         identity._ptoas_identity(str(wrapper))
+
+
+def test_only_active_forwarder_settings_invalidate_process_memo(tmp_path, monkeypatch):
+    first = _elf(tmp_path / "compiler-a", b"a" * 20)
+    second = _elf(tmp_path / "compiler-b", b"b" * 20)
+    inner = tmp_path / "inner"
+    inner.write_text('#!/bin/sh\nPYTHONPATH= exec "$PROJECT_ASSEMBLER" "$@"\n')
+    outer = tmp_path / "outer"
+    outer.write_text(f'#!/bin/sh\nPYTHONPATH= exec "{inner}" "$@"\n')
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: str(outer))
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setenv("PROJECT_ASSEMBLER", str(first))
+    local = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="test-build")
+    monkeypatch.setattr(identity, "_local_builds", lambda *args: (local,) * 4)
+    monkeypatch.setattr(identity, "_python_package", lambda name: [])
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: None)
+
+    initial = _toolchain.capture_toolchain("a2a3", "runtime")
+    assert initial.usable
+    monkeypatch.setenv("REAL_PTOAS", str(second))
+    assert _toolchain.capture_toolchain("a2a3", "runtime") is initial
+    monkeypatch.setenv("PROJECT_ASSEMBLER", str(second))
+    changed = _toolchain.capture_toolchain("a2a3", "runtime")
+    assert changed.usable and changed.ptoas != initial.ptoas
+    monkeypatch.delenv("PROJECT_ASSEMBLER")
+    assert not _toolchain.capture_toolchain("a2a3", "runtime").usable
 
 
 def test_unknown_ptoas_launcher_has_no_build_identity(tmp_path, monkeypatch):

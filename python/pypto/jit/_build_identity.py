@@ -205,8 +205,10 @@ print(repr({
 """
 
 
-def _ptoas_identity(selected: str, wrappers: frozenset[Path] = frozenset()) -> Any:
-    from ._toolchain import _console_interpreter, _run  # noqa: PLC0415
+def _ptoas_identity(
+    selected: str, wrappers: frozenset[Path] = frozenset(), forwarded_env: dict[str, str] | None = None
+) -> Any:
+    from ._toolchain import _console_interpreter, _forwarded_target, _run  # noqa: PLC0415
 
     launcher = Path(selected).absolute()
     with launcher.open("rb") as stream:
@@ -218,17 +220,25 @@ def _ptoas_identity(selected: str, wrappers: frozenset[Path] = frozenset()) -> A
     if lines[:1] == ["#!/bin/sh"]:
         commands = [line.strip() for line in lines[1:] if line.strip() and not line.lstrip().startswith("#")]
         match = re.fullmatch(
-            r'PYTHONPATH= exec "(\$REAL_PTOAS|/[A-Za-z0-9_./+-]+)" "\$@"', "\n".join(commands)
+            r'PYTHONPATH= exec "(?:\$([A-Za-z][A-Za-z0-9_]*)|(/[A-Za-z0-9_./+ -]+))" "\$@"',
+            "\n".join(commands),
         )
         if match:
-            target = os.environ.get("REAL_PTOAS", "") if match[1] == "$REAL_PTOAS" else match[1]
+            name, literal = match.groups()
+            target = literal
+            if name:
+                target = _forwarded_target(name)
+                if wrappers and name == "PYTHONPATH":
+                    target = ""  # The outer exec cleared it.
+                if forwarded_env is not None:
+                    forwarded_env[name] = target
             if not os.path.isabs(target):
                 raise ValueError("Forwarded PTOAS executable must have an absolute path")
             return (
                 str(launcher),
                 _file_digest(launcher)[1],
                 native_build_id(Path("/bin/sh")),
-                _ptoas_identity(target, wrappers | {launcher.resolve()}),
+                _ptoas_identity(target, wrappers | {launcher.resolve()}, forwarded_env),
             )
     try:
         interpreter = _console_interpreter(launcher)
@@ -405,10 +415,12 @@ def _reported(value: Any) -> ComponentInputs:
     )
 
 
-def discover_builds(compiler: Callable[[], Any], ptoas: str, runtime_name: str) -> ToolchainInputs:
+def discover_builds(
+    compiler: Callable[[], Any], ptoas: str, runtime_name: str, forwarded_env: dict[str, str] | None = None
+) -> ToolchainInputs:
     """Overlap the external interpreter probe with local package reads."""
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assembler = pool.submit(_ptoas_identity, ptoas)
+        assembler = pool.submit(_ptoas_identity, ptoas, forwarded_env=forwarded_env)
         sources = pool.submit(_python_package, "pypto")
         selected = compiler()
         components = _local_builds(selected, runtime_name, sources.result())
