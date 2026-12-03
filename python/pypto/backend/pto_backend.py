@@ -294,6 +294,37 @@ using namespace pto;
 
 """
 
+# PTOAS emits an ordered, two-operand TCOLSUM. The A2/A3 ISA fallback
+# synchronizes each row. Repeat the add with a stationary accumulator when
+# the whole row consists of full vectors and the repeat fields fit.
+_ORDERED_COL_SUM = """
+template <class Dst, class Src>
+static __aicore__ void pypto_ordered_col_sum(Dst& dst, Src& src) {
+#if defined(PTO_NPU_ARCH_A2A3) && defined(__DAV_VEC__) && !defined(__CPU_SIM) && !defined(__COSTMODEL)
+    constexpr int stride = Src::RowStride;
+    if constexpr (std::is_same_v<typename Src::DType, float> && Src::isRowMajor && Dst::isRowMajor &&
+                  stride % 8 == 0 && stride / 8 <= 255) {
+        const unsigned rows = src.GetValidRow();
+        const unsigned cols = src.GetValidCol();
+        if (rows > 1 && rows <= 256 && cols > 0 && cols % 64 == 0 && cols == dst.GetValidCol()) {
+            pto_copy_ubuf_to_ubuf(dst.data(), src.data(), 1, cols / 8, 0, 0);
+            pipe_barrier(PIPE_V);
+            set_mask_norm();
+            set_vector_mask(-1, -1);
+            // Repeat feedback on A2/A3 reads the accumulator through the second source.
+            for (unsigned col = 0; col < cols; col += 64) {
+                vadd(dst.data() + col, src.data() + stride + col, dst.data() + col,
+                     rows - 1, 1, 1, 1, 0, stride / 8, 0);
+            }
+            pipe_barrier(PIPE_V);
+            return;
+        }
+    }
+#endif
+    TCOLSUM(dst, src);
+}
+"""
+
 _DEFERRED_COMPLETION_ADAPTER = """\
 // --- Deferred completion adapter ---
 // ABI precondition: supported Simpler dispatchers provide kernel_entry with a
@@ -1427,6 +1458,11 @@ def _wrap_vf_adapters_for_reg_saturation(ptoas_body: str, adapter_symbols: tuple
     return ptoas_body
 
 
+def _adapt_ordered_col_sum(code: str) -> str:
+    code, count = re.subn(r"\bTCOLSUM\((\w+,\s*\w+)\);", r"pypto_ordered_col_sum(\1);", code)
+    return _ORDERED_COL_SUM + code if count else code
+
+
 def _generate_kernel_wrapper(
     func: _ir_core.Function,
     ptoas_code: str,
@@ -1450,7 +1486,7 @@ def _generate_kernel_wrapper(
     uses_spmd = group_uses_spmd or abi.uses_spmd_block_ops
     if module_urma_adapter is None:
         module_urma_adapter = _generate_urma_transfer_adapter(func) if abi.uses_urma_transfer else ""
-    ptoas_body = _preprocess_ptoas_output(ptoas_code)
+    ptoas_body = _adapt_ordered_col_sum(_preprocess_ptoas_output(ptoas_code))
     if reg_saturation_vf_adapters:
         ptoas_body = _wrap_vf_adapters_for_reg_saturation(ptoas_body, reg_saturation_vf_adapters)
     ptoas_body = _honor_runtime_aiv_lane_control(func, ptoas_body, abi=abi)

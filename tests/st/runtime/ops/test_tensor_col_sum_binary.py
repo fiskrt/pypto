@@ -61,5 +61,28 @@ def test_tensor_col_sum_binary(case_run):
     case_run.assert_passed()
 
 
+def _ordered_fp32_case():
+    @pl.jit
+    def reduce(x: pl.Tensor[[128, 128], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]):
+        for i in pl.spmd(1):
+            out[i : i + 1, :] = pl.col_sum(x[:, :])
+        return out
+
+    def golden(tensors):
+        expected = tensors["x"][:1].clone()
+        for row in tensors["x"][1:]:
+            expected += row
+        return {"out": expected}
+
+    inputs = torch.randn(128, 128, generator=torch.Generator().manual_seed(42))
+    return st.case(reduce, inputs, torch.zeros(1, 128), golden=golden, atol=0, rtol=0)
+
+
+@pytest.mark.platforms("a2a3", reason="The A2/A3 ordered sum accumulates FP32 rows in sequence.")
+@st.cases(_ordered_fp32_case())
+def test_ordered_fp32_column_sum(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
