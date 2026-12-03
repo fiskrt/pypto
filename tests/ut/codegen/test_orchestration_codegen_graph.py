@@ -1914,5 +1914,43 @@ def test_calendar_hash_rejected_on_non_graph_calls():
                 return c
 
 
+@pytest.mark.parametrize("runtime_name", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_serial_feedback_scratch_lifetime(tmp_path, runtime_name):
+    @pl.jit
+    def chain(x: pl.InOut[pl.Tensor[[8, 8], pl.FP32]]):
+        for layer in pl.range(8):
+            tmp = pl.create_tensor([8, 8], dtype=pl.FP32)
+            for i in pl.spmd(8):
+                tmp[i : i + 1, :] = pl.add(x[i : i + 1, :], 1.0)
+            for j in pl.spmd(8):
+                x[j : j + 1, :] = pl.mul(tmp[j : j + 1, :], 2.0)
+        return x
+
+    runtime = passes.runtime_kind_from_name(runtime_name)
+    with passes.PassContext([], runtime=runtime):
+        files = pto_backend.generate(chain.lower(), str(tmp_path), skip_ptoas=True, runtime=runtime)
+    code = files["orchestration/chain.cpp"]
+    assert (code.index("alloc_tensors(") < code.index("for (")) == (runtime_name == "host_build_graph")
+    assert ".add_input(ext_x)" in code and ".add_inout(ext_x)" in code
+
+
+def test_independent_loop_iterations_keep_private_scratch(tmp_path):
+    @pl.jit
+    def chain(x: pl.Tensor[[8, 8], pl.FP32], out: pl.Out[pl.Tensor[[8, 8], pl.FP32]]):
+        for layer in pl.range(8):
+            tmp = pl.create_tensor([8, 8], dtype=pl.FP32)
+            for i in pl.spmd(8):
+                tmp[i : i + 1, :] = pl.add(x[i : i + 1, :], 1.0)
+            for j in pl.spmd(8):
+                out[j : j + 1, :] = pl.mul(tmp[j : j + 1, :], 2.0)
+        return out
+
+    runtime = passes.RuntimeKind.HOST_BUILD_GRAPH
+    with passes.PassContext([], runtime=runtime):
+        files = pto_backend.generate(chain.lower(), str(tmp_path), skip_ptoas=True, runtime=runtime)
+    code = files["orchestration/chain.cpp"]
+    assert code.index("for (") < code.index("alloc_tensors(")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -26,9 +26,11 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
@@ -596,6 +598,72 @@ class CallDirectionMutator : public IRMutator {
   int sequential_depth_ = 0;
 };
 
+// Two whole-tensor launches alternating between a carried state and private
+// scratch already form a serial chain. Each consumer publishes the state that
+// the next producer reads, so its scratch read completes before the overwrite.
+bool IsTransfer(const AssignStmtPtr& assign, const ExprPtr& source, const ExprPtr& dest,
+                const ProgramPtr& program) {
+  auto call = assign ? As<Call>(assign->value_) : nullptr;
+  if (!call || call->args_.size() != 2 || !IsA<GlobalVar>(call->op_)) return false;
+  auto directions = call->GetArgDirections();
+  if (directions.size() != 2) return false;
+  auto callee = program->GetFunction(call->op_->name_);
+  if (!callee || (!IsInCoreType(callee->func_type_) && callee->func_type_ != FunctionType::Spmd))
+    return false;
+  auto returned = return_lineage::ExplicitReturnedParamIndex(callee);
+  if (!returned || *returned >= 2) return false;
+  const auto dst = *returned;
+  // A predicated or empty launch would break the dependency chain.
+  for (const auto& [key, value] : call->attrs_) {
+    if (key == kAttrArgDirections) continue;
+    if (key != kAttrCoreNum) return false;
+    auto width = As<ConstInt>(call->GetAttr<ExprPtr>(kAttrCoreNum));
+    if (!width || width->value_ <= 0) return false;
+  }
+  return call->args_[dst] == dest && directions[dst] == ArgDirection::InOut &&
+         call->args_[1 - dst] == source && directions[1 - dst] == ArgDirection::Input;
+}
+
+StmtPtr ReuseFeedbackScratch(const StmtPtr& body, const FunctionPtr& func, const ProgramPtr& program) {
+  auto top = As<SeqStmts>(body);
+  if (!top) return body;
+  std::vector<StmtPtr> rewritten;
+  for (const auto& stmt : top->stmts_) {
+    rewritten.push_back(stmt);
+    auto loop = As<ForStmt>(stmt);
+    if (!loop || loop->kind_ != ForKind::Sequential || loop->iter_args_.size() != 1 ||
+        transform_utils::EvalConstTripCount(loop).value_or(0) < 2)
+      continue;
+    const auto& state = loop->iter_args_[0];
+    const auto param = std::find(func->params_.begin(), func->params_.end(), state->initValue_);
+    if (param == func->params_.end() ||
+        func->param_directions_[param - func->params_.begin()] != ParamDirection::InOut)
+      continue;
+    auto seq = As<SeqStmts>(loop->body_);
+    if (!seq || seq->stmts_.size() != 4) continue;
+    auto alloc = As<AssignStmt>(seq->stmts_[0]);
+    auto create = alloc ? As<Call>(alloc->value_) : nullptr;
+    if (!IsOp(create, "tensor.create") || create->GetKwarg<bool>("manual_dep", false)) continue;
+    auto shape = As<MakeTuple>(create->args_[0]);
+    if (!shape || !std::all_of(shape->elements_.begin(), shape->elements_.end(),
+                               [](const ExprPtr& dim) { return IsA<ConstInt>(dim); }))
+      continue;
+    auto produce = As<AssignStmt>(seq->stmts_[1]);
+    auto consume = As<AssignStmt>(seq->stmts_[2]);
+    auto yield = As<YieldStmt>(seq->stmts_[3]);
+    if (!IsTransfer(produce, state, alloc->var_, program) ||
+        !IsTransfer(consume, produce->var_, state, program) || !yield || yield->value_.size() != 1 ||
+        yield->value_[0] != consume->var_)
+      continue;
+    auto copy = MutableCopy(loop);
+    copy->body_ = SeqStmts::Flatten({produce, consume, yield}, seq->span_);
+    rewritten.back() = alloc;
+    rewritten.push_back(copy);
+  }
+  if (rewritten.size() == top->stmts_.size()) return body;
+  return SeqStmts::Flatten(std::move(rewritten), top->span_);
+}
+
 }  // namespace
 
 namespace pass {
@@ -641,6 +709,11 @@ Pass DeriveCallDirections() {
                                    pw_collector.first_writer_roots, enclosing_param_dir_by_root);
       auto new_body = mutator.VisitStmt(func->body_);
 
+      auto ctx = PassContext::Current();
+      if (ctx && ctx->GetRuntime() == RuntimeKind::HostBuildGraph &&
+          func->func_type_ == FunctionType::Orchestration && func->GetAttr<bool>(kAttrAutoScope, true)) {
+        new_body = ReuseFeedbackScratch(new_body, func, program);
+      }
       if (new_body.get() == func->body_.get()) continue;
       func =
           std::make_shared<Function>(func->name_, func->params_, func->param_directions_, func->return_types_,
