@@ -2448,15 +2448,19 @@ class TestGenerateKernelWrapper:
         wrapper = _generate_kernel_wrapper(func, SAMPLE_PTOAS_OUTPUT)
         assert "void kernel_entry(__gm__ int64_t* args)" in wrapper
 
-    def test_only_ordered_col_sum_uses_repeat_adapter(self):
+    @pytest.mark.parametrize("prefix", ["", "pto::", "::pto::"])
+    def test_only_ordered_col_sum_uses_repeat_adapter(self, prefix):
         func = _make_func("my_kernel", [("x", "tensor"), ("out", "tensor")])
-        statement = "TCOLSUM(dst, src);"
-        binary = "TCOLSUM(dst, src, tmp, true);"
-        output = SAMPLE_PTOAS_OUTPUT.replace("TADDS(v2);", statement + "\n  " + binary)
+        statement = f"{prefix}TCOLSUM(dst, src);"
+        other_calls = (
+            "  pto::TCOLSUM(dst, src, tmp, true);\n  other::TCOLSUM(dst, src);\n  obj.TCOLSUM(dst, src);"
+        )
+        untouched = SAMPLE_PTOAS_OUTPUT.replace("TADDS(v2);", other_calls)
+        output = untouched.replace(other_calls, statement + "\n" + other_calls)
         wrapper = _generate_kernel_wrapper(func, output)
-        assert "pypto_ordered_col_sum(dst, src);" in wrapper
-        assert binary in wrapper
-        assert "pypto_ordered_col_sum" not in _generate_kernel_wrapper(func, output.replace(statement, ""))
+        assert "\n  ::pypto_ordered_col_sum(dst, src);" in wrapper
+        assert other_calls in wrapper
+        assert "pypto_ordered_col_sum" not in _generate_kernel_wrapper(func, untouched)
 
     def test_contains_includes(self):
         func = _make_func("my_kernel", [("a", "tensor"), ("s", "scalar"), ("out", "tensor")])

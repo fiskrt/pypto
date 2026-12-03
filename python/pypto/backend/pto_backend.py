@@ -1459,7 +1459,13 @@ def _wrap_vf_adapters_for_reg_saturation(ptoas_body: str, adapter_symbols: tuple
 
 
 def _adapt_ordered_col_sum(code: str) -> str:
-    code, count = re.subn(r"\bTCOLSUM\((\w+,\s*\w+)\);", r"pypto_ordered_col_sum(\1);", code)
+    # Match the standalone two-tile statement emitted by PTOAS. Leave other
+    # overloads, namespaces and member calls to normal C++ lookup.
+    code, count = re.subn(
+        r"(?m)^([ \t]*)(?:(?:::)?pto::)?TCOLSUM\((\w+,[ \t]*\w+)\);",
+        r"\1::pypto_ordered_col_sum(\2);",
+        code,
+    )
     return _ORDERED_COL_SUM + code if count else code
 
 
