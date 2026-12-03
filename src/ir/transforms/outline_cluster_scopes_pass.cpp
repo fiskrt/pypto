@@ -26,6 +26,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
@@ -44,6 +45,29 @@ namespace ir {
 namespace pass {
 
 namespace {
+
+// A standalone SPMD wrapper forwards descriptors to a kernel. Build leading
+// tensor views in orchestration so the wrapper captures the view and its offset.
+class LiftSpmdArgumentViews : public IRMutator {
+  StmtPtr VisitStmt_(const SpmdScopeStmtPtr& scope) override {
+    auto body = As<SeqStmts>(scope->body_);
+    if (!body) return scope;
+    auto first = body->stmts_.begin();
+    while (first != body->stmts_.end()) {
+      auto assign = As<AssignStmt>(*first);
+      auto call = assign ? As<Call>(assign->value_) : nullptr;
+      if (!IsOp(call, "tensor.slice") && !IsOp(call, "tensor.reshape")) break;
+      if (std::any_of(call->args_.begin(), call->args_.end(), transform_utils::ExprContainsCallLike)) break;
+      ++first;
+    }
+    if (first == body->stmts_.begin() || first == body->stmts_.end()) return scope;
+    auto launch = MutableCopy(scope);
+    launch->body_ = SeqStmts::Flatten(std::vector<StmtPtr>(first, body->stmts_.end()), body->span_);
+    std::vector<StmtPtr> stmts(body->stmts_.begin(), first);
+    stmts.push_back(launch);
+    return SeqStmts::Flatten(std::move(stmts), scope->span_);
+  }
+};
 
 /// SPMD launch spec lifted out of a Group function's nested ``pl.spmd`` scope,
 /// together with the Group it came from (needed to translate the spec back into
@@ -401,6 +425,8 @@ Pass OutlineClusterScopes() {
                                     cluster_outlined.end());
 
       // Second pass: outline standalone Spmd scopes (those not inside a Cluster)
+      LiftSpmdArgumentViews lift_views;
+      body_after_cluster = lift_views.VisitStmt(body_after_cluster);
       outline_utils::VarCollector refreshed_collector;
       for (const auto& var : func->params_) {
         refreshed_collector.CollectParameter(var);

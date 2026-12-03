@@ -237,5 +237,42 @@ class Views:
     assert str(result_type.shape[0]) == "16"
 
 
+@pytest.mark.parametrize(
+    ("expression", "shape", "method"),
+    [("pl.slice(x, [1, 8], [i, 0])", "[1, 8]", "view"), ("pl.reshape(x, [1, 32])", "[1, 32]", "reshape")],
+)
+def test_spmd_forwards_view_descriptor(tmp_path, expression, shape, method):
+    source = tmp_path / "external.cpp"
+    source.write_text('extern "C" void kernel_entry(long long* args) {}\n')
+    program = pl.parse(f"""
+import pypto.language as pl
+@pl.program
+class Views:
+    @pl.function(type=pl.FunctionType.AIV, external_source={str(source)!r})
+    def consume(
+        self, x: pl.Tensor[{shape}, pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
+    ) -> pl.Tensor[[1, 8], pl.FP32]:
+        pl.func_attr({{"external_return_params": [out]}})
+        ...
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[4, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
+    ) -> pl.Tensor[[1, 8], pl.FP32]:
+        for i in pl.range(4):
+            with pl.spmd(1):
+                out = self.consume({expression}, out)
+        return out
+""")
+    runtime = passes.RuntimeKind.HOST_BUILD_GRAPH
+    with passes.PassContext([], runtime=runtime):
+        after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        code = generate(after, str(tmp_path / "generated"), skip_ptoas=True, runtime=runtime)[
+            "orchestration/main.cpp"
+        ]
+    view = re.search(rf"Tensor (\w+) = ext_x\.{method}\(", code)
+    assert view and f".add_input({view[1]})" in code
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
