@@ -722,6 +722,24 @@ def test_ptoas_requires_interpreter_evidence(selected_ptoas_wheel, field, value)
         identity._ptoas_identity(str(wheel.launcher))
 
 
+def test_forwarding_ptoas_wrapper_tracks_launcher_and_compiler(tmp_path, monkeypatch):
+    target = _elf(tmp_path / "compiler", b"a" * 20)
+    monkeypatch.setenv("REAL_PTOAS", str(target))
+    wrapper = tmp_path / "wrapper"
+    script = '#!/bin/sh\nPYTHONPATH= exec "$REAL_PTOAS" "$@"\n'
+    wrapper.write_text(script)
+    first = identity._ptoas_identity(str(wrapper))
+    assert identity._ptoas_identity(str(wrapper)) == first
+    wrapper.write_text(script + "# changed\n")
+    second = identity._ptoas_identity(str(wrapper))
+    assert first != second
+    _elf(target, b"b" * 20)
+    assert identity._ptoas_identity(str(wrapper)) != second
+    monkeypatch.setenv("REAL_PTOAS", str(wrapper))
+    with pytest.raises(ValueError, match="cycle"):
+        identity._ptoas_identity(str(wrapper))
+
+
 def test_unknown_ptoas_launcher_has_no_build_identity(tmp_path, monkeypatch):
     launcher = tmp_path / "ptoas-wrapper"
     launcher.write_text('#!/bin/sh\nexec ptoas "$@"\n')

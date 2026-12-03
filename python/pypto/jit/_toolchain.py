@@ -995,6 +995,7 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             sanitizers,
             os.environ.get("ASCEND_HOME_PATH"),
             os.environ.get("PTOAS_ROOT"),
+            os.environ.get("REAL_PTOAS"),
             loader_path,
             loader_cwd,
             os.environ.get("PTOAS_PYTHON"),

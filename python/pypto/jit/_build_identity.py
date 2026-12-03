@@ -19,6 +19,7 @@ import ast
 import hashlib
 import importlib
 import os
+import re
 import struct
 import sys
 from collections.abc import Callable
@@ -204,18 +205,39 @@ print(repr({
 """
 
 
-def _ptoas_identity(selected: str) -> Any:
+def _ptoas_identity(selected: str, wrappers: frozenset[Path] = frozenset()) -> Any:
     from ._toolchain import _console_interpreter, _run  # noqa: PLC0415
 
     launcher = Path(selected).absolute()
     with launcher.open("rb") as stream:
         if stream.read(4) == b"\x7fELF":
             return (str(launcher.resolve()), native_build_id(launcher))
+    if launcher.resolve() in wrappers:
+        raise ValueError(f"PTOAS launcher cycle: {launcher}")
+    lines = launcher.read_text().splitlines()
+    if lines[:1] == ["#!/bin/sh"]:
+        commands = [line.strip() for line in lines[1:] if line.strip() and not line.lstrip().startswith("#")]
+        match = re.fullmatch(
+            r'PYTHONPATH= exec "(\$REAL_PTOAS|/[A-Za-z0-9_./+-]+)" "\$@"', "\n".join(commands)
+        )
+        if match:
+            target = os.environ.get("REAL_PTOAS", "") if match[1] == "$REAL_PTOAS" else match[1]
+            if not os.path.isabs(target):
+                raise ValueError("Forwarded PTOAS executable must have an absolute path")
+            return (
+                str(launcher),
+                _file_digest(launcher)[1],
+                native_build_id(Path("/bin/sh")),
+                _ptoas_identity(target, wrappers | {launcher.resolve()}),
+            )
     try:
         interpreter = _console_interpreter(launcher)
     except ValueError as exc:
         raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}") from exc
-    selected_modules = ast.literal_eval(_run([str(interpreter), "-c", _PTOAS_PROBE, str(launcher.parent)]))
+    command = [str(interpreter), "-c", _PTOAS_PROBE, str(launcher.parent)]
+    if wrappers:
+        command = ["/usr/bin/env", "PYTHONPATH=", *command]
+    selected_modules = ast.literal_eval(_run(command))
     version = selected_modules.get("interpreter_version")
     cache_tag = selected_modules.get("interpreter_cache_tag")
     if not isinstance(version, str) or not version or not isinstance(cache_tag, str) or not cache_tag:

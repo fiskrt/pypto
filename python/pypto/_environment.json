@@ -138,6 +138,10 @@
       "category": "tool_resolution",
       "reason": "Packaged PTOAS launcher interpreter selection; inventory interpreter resources and native dependencies."
     },
+    "REAL_PTOAS": {
+      "category": "tool_resolution",
+      "reason": "Selects the compiler behind a forwarding PTOAS shell wrapper."
+    },
     "PTOAS_ROOT": {
       "category": "tool_resolution",
       "reason": "Use the shared ptoas resolver; inventory the selected launcher and its dependencies."
